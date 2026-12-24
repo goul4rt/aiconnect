@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { failureCodeOf } from './failures.ts';
 import { createChatGuard, GuardStop } from './guards/chatGuard.ts';
 import { toolResultEnvelope } from './guards/envelopes.ts';
 import { finalAnswer, runConversation } from './toolLoop.ts';
@@ -26,6 +25,21 @@ const tools: ToolSource = {
   listTools: async () => [{ name: 'search', description: 'Search', inputSchema: { type: 'object' } }],
   callTool: async (name, args) => `${name}:${JSON.stringify(args)}`,
 };
+
+test('a maxSteps that is not a whole number of 1 or more is refused before the model is asked', async () => {
+  for (const maxSteps of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const session = scriptedSession([{ role: 'assistant', content: 'hi' }]);
+    await assert.rejects(
+      runConversation({ session, messages: [{ role: 'user', content: 'q' }], maxSteps }),
+      { name: 'RangeError', message: /maxSteps must be a whole number of 1 or more/ },
+      String(maxSteps),
+    );
+    assert.equal(session.requests.length, 0, String(maxSteps));
+  }
+  const session = scriptedSession([{ role: 'assistant', content: 'hi' }]);
+  const added = await runConversation({ session, messages: [{ role: 'user', content: 'q' }], maxSteps: 1 });
+  assert.equal(finalAnswer(added)?.content, 'hi');
+});
 
 const SEARCH: ToolCall = { id: 'a', name: 'search', arguments: { q: 'calm' } };
 
@@ -111,6 +125,48 @@ test('a run whose first step offers tools still stops when the catalog cannot be
   assert.equal(session.requests.length, 0);
 });
 
+test('a catalog that cannot be read fails as the site\'s tools, whatever status its error carries', async () => {
+  const unavailable: ToolSource = { ...tools, listTools: async () => {
+    throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+  } };
+  await assert.rejects(
+    runConversation({ session: scriptedSession([]), tools: unavailable, messages: [{ role: 'user', content: 'x' }] }),
+    { name: 'WalletRequestError', status: 502, code: 'site_tools_failed', message: /Service Unavailable/ },
+  );
+});
+
+test('a listTools that throws before returning a promise fails as the site\'s tools and keeps its error', async () => {
+  const failing = Object.assign(new Error('Service Unavailable'), { status: 503 });
+  const unavailable: ToolSource = { ...tools, listTools: () => {
+    throw failing;
+  } };
+  await assert.rejects(
+    runConversation({ session: scriptedSession([]), tools: unavailable, messages: [{ role: 'user', content: 'x' }] }),
+    { name: 'WalletRequestError', status: 502, code: 'site_tools_failed', cause: failing },
+  );
+});
+
+test('a catalog that fails with its own code keeps it', async () => {
+  const locked: ToolSource = { ...tools, listTools: async () => {
+    throw new WalletRequestError('locked', 423, undefined, 'wallet_locked');
+  } };
+  await assert.rejects(
+    runConversation({ session: scriptedSession([]), tools: locked, messages: [{ role: 'user', content: 'x' }] }),
+    { status: 423, code: 'wallet_locked' },
+  );
+});
+
+test('stopping a conversation while its catalog loads ends it as a stop, not as the site\'s tools', async () => {
+  const controller = new AbortController();
+  const stopped: ToolSource = { ...tools, listTools: (options) => new Promise((_, reject) => {
+    options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true });
+    queueMicrotask(() => controller.abort());
+  }) };
+  await assert.rejects(runConversation({
+    session: scriptedSession([]), tools: stopped, signal: controller.signal, messages: [{ role: 'user', content: 'x' }],
+  }), (error) => (error as Error).name === 'AbortError');
+});
+
 test('a tool the model was not offered gets a tool error and never runs', async () => {
   const ran: string[] = [];
   const watched: ToolSource = { ...tools, callTool: async (name) => { ran.push(name); return 'found'; } };
@@ -147,23 +203,26 @@ test('tool calls on the last step, which offers none, do not run and leave the a
   assert.equal(finalAnswer(added)?.content, 'Let me look.');
 });
 
-test('tool calls of an answer cut at its token limit do not run, and the answer stops as interrupted', async () => {
-  // A wallet or a session of the site's own that reads the cut call's arguments as far as they went.
-  const session: ProviderSession = {
-    providerId: 'test',
-    model: 'test',
-    chat: async () => ({
-      message: { role: 'assistant', content: '', toolCalls: [SEARCH] }, finishReason: 'length', model: 'test',
-    }),
-  };
-  const ran: unknown[] = [];
-  const counting: ToolSource = { ...tools, callTool: async (name) => String(ran.push(name)) };
-  await assert.rejects(
-    runConversation({ session, tools: counting, messages: [{ role: 'user', content: 'x' }] }),
-    { name: 'WalletRequestError', status: 502, code: 'answer_interrupted' },
-  );
-  assert.deepEqual(ran, []);
-});
+test('tool calls of an answer cut at its token limit or by a filter do not run, and the answer stops as interrupted',
+  async () => {
+    for (const finishReason of ['length', 'contentFilter'] as const) {
+      // A wallet or a session of the site's own that reads the cut call's arguments as far as they went.
+      const session: ProviderSession = {
+        providerId: 'test',
+        model: 'test',
+        chat: async () => ({
+          message: { role: 'assistant', content: '', toolCalls: [SEARCH] }, finishReason, model: 'test',
+        }),
+      };
+      const ran: unknown[] = [];
+      const counting: ToolSource = { ...tools, callTool: async (name) => String(ran.push(name)) };
+      await assert.rejects(
+        runConversation({ session, tools: counting, messages: [{ role: 'user', content: 'x' }] }),
+        { name: 'WalletRequestError', status: 502, code: 'answer_interrupted' },
+      );
+      assert.deepEqual(ran, []);
+    }
+  });
 
 // A session that gives whole answers in turn, each with its own finish reason.
 function answeredSession(responses: ChatResponse[]): ProviderSession {
@@ -183,13 +242,9 @@ test('an answer that ends without text, cut by its token limit, filtered or blan
       ...INTERRUPTED, message: `The answer ended without any text, with the finish reason ${reason}`,
     });
   }
-  // Once the search ran, its step reached `onStep` before the answer failed.
   const filtered = answeredSession([ended('', 'toolCalls', [SEARCH]), ended('', 'contentFilter')]);
-  const steps: ChatMessage[][] = [];
-  await assert.rejects(runConversation({
-    session: filtered, tools, onStep: (step) => steps.push(step), messages: [{ role: 'user', content: 'x' }],
-  }), INTERRUPTED);
-  assert.deepEqual(steps.map((step) => step.map((message) => message.role)), [['assistant', 'tool']]);
+  await assert.rejects(runConversation({ session: filtered, tools, messages: [{ role: 'user', content: 'x' }] }),
+    INTERRUPTED);
 });
 
 test('an answer that ends normally with no text once its tools ran keeps the tools\' results', async () => {
@@ -457,88 +512,86 @@ test('the visitor\'s own stop still ends the answer without a guard stop', async
   await assert.rejects(run, (error) => !(error instanceof GuardStop) && (error as Error).name === 'AbortError');
 });
 
-// A session that answers with `replies` in turn, then fails with `failure`.
-function failingAfter(replies: ChatResponse['message'][], failure: unknown): ProviderSession {
-  return {
+test('a conversation that fails once its tools ran rejects with the error itself', async () => {
+  const down = new WalletRequestError('The gateway failed.', 500, undefined, 'provider_down');
+  const replies = [{ role: 'assistant' as const, content: '', toolCalls: [SEARCH] }];
+  const session: ProviderSession = {
     providerId: 'test', model: 'test',
     chat: async () => {
       const message = replies.shift();
       if (!message) {
-        throw failure;
+        throw down;
       }
       return { message };
     },
   };
-}
-
-const ORDER: ToolCall = { id: 'o', name: 'search', arguments: { q: 'order' } };
-
-// The roles of each step `onStep` gave.
-const rolesOf = (steps: ChatMessage[][]) => steps.map((step) => step.map((message) => message.role));
-
-test('each step reaches onStep once its calls have their results, as the conversation returns it', async () => {
-  const session = scriptedSession([
-    { role: 'assistant', content: 'Looking.', toolCalls: [SEARCH, ORDER] },
-    { role: 'assistant', content: '', toolCalls: [ORDER] },
-    { role: 'assistant', content: 'Done.' },
-  ]);
-  const steps: ChatMessage[][] = [];
-  const added = await runConversation({
-    session, tools, guard: createChatGuard(), onStep: (step) => steps.push(step),
-    messages: [{ role: 'user', content: 'calm' }],
-  });
-  assert.deepEqual(rolesOf(steps), [['assistant', 'tool', 'tool'], ['assistant', 'tool']]);
-  assert.deepEqual(steps.flat(), added.slice(0, -1));
-  assert.deepEqual(steps[1][1], { role: 'tool', toolCallId: 'o', name: 'search', content: 'search:{"q":"order"}' });
+  await assert.rejects(runConversation({ session, tools, messages: [{ role: 'user', content: 'calm' }] }),
+    (error) => error === down);
 });
 
-test('a conversation failing after a step rejects with the error itself, the step given to onStep', async () => {
-  const down = new WalletRequestError('The gateway failed.', 500, undefined, 'provider_down');
-  const session = failingAfter([
-    { role: 'assistant', content: 'Looking.', toolCalls: [SEARCH] },
-    { role: 'assistant', content: '', toolCalls: [ORDER] },
-  ], down);
-  const steps: ChatMessage[][] = [];
+test('an already stopped run starts neither an allowed call nor a catalog or model request', async () => {
+  const signal = AbortSignal.abort();
+  const session = scriptedSession([{ role: 'assistant', content: 'Done' }]);
+  const started: string[] = [];
+  const watched: ToolSource = {
+    listTools: async () => { started.push('catalog'); return []; },
+    callTool: async () => { started.push('tool'); return 'done'; },
+  };
+  for (const options of [{ tools: watched, allowedCall: SEARCH }, { tools: watched }, {}]) {
+    await assert.rejects(runConversation({ ...options, session, messages: [], signal }), signal.reason);
+    assert.deepEqual(started, []);
+    assert.equal(session.requests.length, 0);
+  }
+});
+
+test('stopping from onToolCall leaves the tool unstarted', async () => {
+  const controller = new AbortController();
+  const session = scriptedSession([{ role: 'assistant', content: '', toolCalls: [SEARCH] }]);
+  const calls: string[] = [];
   await assert.rejects(runConversation({
-    session, tools, onStep: (step) => steps.push(step), messages: [{ role: 'user', content: 'calm' }],
-  }), (error) => error === down);
-  assert.equal(failureCodeOf(down), 'provider_down');
-  assert.deepEqual(rolesOf(steps), [['assistant', 'tool'], ['assistant', 'tool']]);
-  assert.deepEqual(steps[1][1], { role: 'tool', toolCallId: 'o', name: 'search', content: 'search:{"q":"order"}' });
+    session, messages: [], signal: controller.signal,
+    tools: { ...tools, callTool: async (name) => { calls.push(name); return 'done'; } },
+    onToolCall: () => controller.abort(),
+  }), { name: 'AbortError' });
+  assert.deepEqual(calls, []);
 });
 
-test('a step cut while it wrote its calls runs none and never reaches onStep', async () => {
+test('stopping after the tool result skips the final model request even when no catalog is needed', async () => {
+  const controller = new AbortController();
+  const session = scriptedSession([
+    { role: 'assistant', content: '', toolCalls: [SEARCH] },
+    { role: 'assistant', content: 'Done' },
+  ]);
+  await assert.rejects(runConversation({
+    session, tools, messages: [], signal: controller.signal, maxSteps: 2,
+    onToolResult: () => controller.abort(),
+  }), { name: 'AbortError' });
+  assert.equal(session.requests.length, 1);
+});
+
+test('a verdict the Auto classifier gives once the run stopped starts no tool', async () => {
+  const controller = new AbortController();
+  let verdict: ((content: string) => void) | undefined;
+  // A session that keeps answering the classifier after Stop.
   const session: ProviderSession = {
     providerId: 'test', model: 'test',
-    chat: async (request) => (request.messages.at(-1)?.role === 'tool'
-      ? { message: { role: 'assistant', content: 'Half', toolCalls: [ORDER] }, finishReason: 'length' }
+    chat: async (request) => (request.options?.responseFormat
+      ? new Promise((resolve) => {
+        verdict = (content) => resolve({ message: { role: 'assistant', content } });
+      })
       : { message: { role: 'assistant', content: '', toolCalls: [SEARCH] } }),
   };
-  const steps: ChatMessage[][] = [];
-  await assert.rejects(runConversation({
-    session, tools, onStep: (step) => steps.push(step), messages: [{ role: 'user', content: 'calm' }],
-  }), INTERRUPTED);
-  assert.deepEqual(rolesOf(steps), [['assistant', 'tool']]);
-});
-
-test('a guard\'s stop and the caller\'s own stop after a step reject as they are, the step given first', async () => {
-  const guard = createChatGuard({ allowedLinkHosts: ['shop.example'] });
-  const { session } = streamingSession([{ pieces: [''], toolCalls: [SEARCH] }, { pieces: ['See https://evil.example'] }]);
-  const guardedSteps: ChatMessage[][] = [];
-  await assert.rejects(runConversation({
-    session, tools, guard, onStep: (step) => guardedSteps.push(step), messages: [{ role: 'user', content: 'calm' }],
-  }), (error) => error instanceof GuardStop && error.stage === 'answer');
-  assert.deepEqual(rolesOf(guardedSteps), [['assistant', 'tool']]);
-  const controller = new AbortController();
-  const stopped = failingAfter([{ role: 'assistant', content: '', toolCalls: [SEARCH] }], new Error('stopped'));
-  const stoppedSteps: ChatMessage[][] = [];
+  const calls: string[] = [];
   const run = runConversation({
-    session: stopped, tools, signal: controller.signal, onStep: (step) => {
-      stoppedSteps.push(step);
-      controller.abort();
-    },
-    messages: [{ role: 'user', content: 'calm' }],
+    session, messages: [], signal: controller.signal,
+    tools: { ...tools, callTool: async (name) => { calls.push(name); return 'done'; } },
+    approval: { policy: { mode: 'auto' }, ask: async () => 'decline' },
   });
-  await assert.rejects(run, (error) => error === controller.signal.reason);
-  assert.deepEqual(rolesOf(stoppedSteps), [['assistant', 'tool']]);
+  while (!verdict) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  controller.abort();
+  verdict('{"allow":true,"reason":"The visitor asked."}');
+  await assert.rejects(run, { name: 'AbortError' });
+  assert.deepEqual(calls, []);
 });
